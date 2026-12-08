@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASR en vivo · Whisper vs Wav2Vec2 (React + WebSocket)</title>
+<!--
+  Frontend React (archivo único, sin build): dos WebSockets INDEPENDIENTES,
+  uno por modelo (whisper / wav2vec2), alimentados por el mismo micrófono.
+
+  Cómo usarlo con el backend:
+    1. python run.py                      (arranca el backend en :8000)
+    2. abre http://127.0.0.1:8000/static/asr-react.html
+    3. pega la API key (se imprime al arrancar run.py / secrets/api_key.txt)
+    4. pulsa "Conectar" en cada modelo y luego "Activar micrófono"
+
+  Protocolo: /api/ws/transcribe?model=whisper|wav2vec2&sample_rate=…&format=pcm16&api_key=…
+    cliente → servidor : frames binarios PCM16 LE mono + {"type":"end"|"reset"}
+    servidor → cliente : JSON ready | partial | final | info | error
+-->
+<style>
+:root{
+  --bg:#0f1220; --panel:#171b2e; --panel2:#1d2340; --line:#2a3154;
+  --text:#e8eaf6; --muted:#98a2c8; --dim:#6b76a3;
+  --whisper:#8b5cf6; --wav2vec2:#f59e0b;
+  --ok:#34d399; --err:#f87171; --warn:#fbbf24; --info:#60a5fa;
+  --radius:14px;
+}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{
+  background:radial-gradient(1200px 500px at 50% -10%, #1a1f3d 0%, var(--bg) 60%) fixed, var(--bg);
+  color:var(--text);
+  font:16px/1.5 system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;
+  padding:clamp(10px,2vw,24px);
+  min-height:100vh;
+}
+.app{max-width:1280px;margin:0 auto;display:flex;flex-direction:column;gap:14px}
+
+/* ---------- cabecera ---------- */
+header.top{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:flex-end;justify-content:space-between}
+h1{font-size:clamp(1.15rem,2.6vw,1.55rem);margin:0;letter-spacing:.2px}
+h1 .vs{color:var(--muted);font-weight:500;font-size:.72em;margin:0 .25em}
+h1 .w{color:#c4b5fd} h1 .v{color:#fcd34d}
+.sub{color:var(--muted);font-size:.82rem;margin:3px 0 0}
+.config{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.config label{display:flex;gap:6px;align-items:center;font-size:.75rem;color:var(--muted)}
+input[type=text],input[type=password]{
+  background:#10142a;border:1px solid var(--line);color:var(--text);
+  border-radius:8px;padding:8px 10px;font-size:.85rem;min-width:0;
+}
+input#url{width:min(220px,58vw)} input#key{width:min(165px,50vw)}
+input:focus-visible{outline:2px solid #4f46e5;outline-offset:1px}
+
+/* ---------- botones y chips ---------- */
+button{
+  border:0;border-radius:9px;padding:9px 14px;font-size:.85rem;font-weight:600;
+  cursor:pointer;background:var(--panel2);color:var(--text);
+  transition:filter .15s,transform .05s;
+}
+button:hover:not(:disabled){filter:brightness(1.18)}
+button:active:not(:disabled){transform:translateY(1px)}
+button:disabled{opacity:.4;cursor:not-allowed}
+button.primary{background:linear-gradient(135deg,#4f46e5,#7c3aed)}
+button.ghost{background:transparent;border:1px solid var(--line)}
+button.danger{background:transparent;border:1px solid #7f1d1d;color:#fca5a5}
+button.small{padding:6px 10px;font-size:.75rem}
+.badge{
+  font-size:.72rem;padding:4px 10px;border-radius:999px;border:1px solid var(--line);
+  color:var(--muted);display:inline-flex;gap:6px;align-items:center;white-space:nowrap;
+  max-width:100%;overflow:hidden;text-overflow:ellipsis;
+}
+.badge.ok{color:#a7f3d0;border-color:#065f46;background:rgba(16,185,129,.08)}
+.badge.err{color:#fecaca;border-color:#7f1d1d;background:rgba(248,113,113,.08)}
+.badge.wait{color:#fde68a;border-color:#78350f;background:rgba(251,191,36,.08)}
+.dot{width:9px;height:9px;border-radius:50%;display:inline-block;flex:none}
+.dot.idle{background:#5b6485}
+.dot.connecting{background:var(--warn);animation:pulse 1s infinite}
+.dot.ready{background:var(--ok);box-shadow:0 0 8px rgba(52,211,153,.8)}
+.dot.error{background:var(--err)}
+@keyframes pulse{50%{opacity:.3}}
+
+/* ---------- barra de micrófono ---------- */
+.card{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:clamp(12px,2vw,18px)}
+.micbar{display:flex;flex-wrap:wrap;gap:16px;align-items:center}
+.micbtn{
+  width:68px;height:68px;border-radius:50%;font-size:1.5rem;flex:none;
+  display:grid;place-items:center;border:2px solid var(--line);position:relative;
+}
+.micbtn:disabled{opacity:.4}
+.micbtn.on{background:radial-gradient(circle at 32% 30%,#ef4444,#991b1b);border-color:#ef4444;animation:pulse2 1.6s infinite}
+.micbtn.wait{border-color:var(--warn);color:var(--warn)}
+@keyframes pulse2{50%{box-shadow:0 0 0 10px rgba(239,68,68,.12)}}
+.micmid{flex:1;min-width:220px;display:flex;flex-direction:column;gap:8px}
+.microw{display:flex;gap:10px;flex-wrap:wrap;align-items:baseline;justify-content:space-between}
+.microw b{font-size:1rem}
+.microw .tiempo{font-variant-numeric:tabular-nums;color:var(--muted);font-size:.85rem}
+.vu .track{height:10px;background:#10142a;border-radius:99px;overflow:hidden;border:1px solid var(--line)}
+.vu .fill{height:100%;width:0%;background:linear-gradient(90deg,#34d399 0%,#fbbf24 65%,#f87171 100%);transition:width .1s linear}
+.micmsg{font-size:.8rem;color:var(--muted);min-height:1.2em}
+.micmsg.err{color:var(--err)}
+.micmsg.on{color:var(--ok)}
+.controls{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
+.controls .sep{flex:1}
+label.sel{display:flex;gap:6px;align-items:center;font-size:.75rem;color:var(--muted)}
+select{background:#10142a;border:1px solid var(--line);color:var(--text);border-radius:8px;padding:7px 8px;font-size:.8rem}
+
+/* ---------- paneles por modelo ---------- */
+.paneles{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(340px,100%),1fr));gap:14px}
+.panel{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);display:flex;flex-direction:column;overflow:hidden}
+.panel > header{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:12px 14px;border-bottom:1px solid var(--line)}
+.modeltag{font-weight:700;font-size:.92rem;padding:4px 12px;border-radius:999px;flex:none}
+.panel[data-model=whisper] .modeltag{background:rgba(139,92,246,.16);color:#c4b5fd;border:1px solid rgba(139,92,246,.45)}
+.panel[data-model=wav2vec2] .modeltag{background:rgba(245,158,11,.14);color:#fcd34d;border:1px solid rgba(245,158,11,.45)}
+.panel > header .st{display:flex;gap:6px;align-items:center;font-size:.75rem;color:var(--muted)}
+.panel > header .sep{flex:1}
+.chips{display:flex;gap:6px;flex-wrap:wrap;padding:10px 14px 0}
+.chip{font-size:.68rem;padding:3px 9px;border-radius:99px;background:#10142a;border:1px solid var(--line);color:var(--muted)}
+.partial{
+  margin:10px 14px 2px;padding:10px 12px;border:1px dashed var(--line);border-radius:10px;
+  color:#c7d2fe;font-style:italic;min-height:46px;white-space:pre-wrap;overflow-wrap:anywhere;
+}
+.partial .ph{color:var(--dim)}
+.transcript{
+  margin:8px 14px;padding:0 4px 4px;overflow-y:auto;max-height:36vh;min-height:96px;
+  display:flex;flex-direction:column;gap:10px;scrollbar-width:thin;
+}
+.final .texto{white-space:pre-wrap;overflow-wrap:anywhere}
+.final .meta{color:var(--dim);font-size:.7rem;margin-top:2px}
+.empty{color:var(--dim);font-size:.8rem;font-style:italic}
+.acciones{display:flex;flex-wrap:wrap;gap:6px;padding:10px 14px;border-top:1px solid var(--line);align-items:center;margin-top:auto}
+.acciones .sep{flex:1}
+.chk{display:flex;gap:5px;align-items:center;font-size:.72rem;color:var(--muted);cursor:pointer}
+.msgline{padding:0 14px 12px;font-size:.75rem;color:var(--muted);min-height:1.1em;overflow-wrap:anywhere}
+.msgline .err{color:var(--err)}
+
+footer{color:var(--dim);font-size:.72rem;text-align:center;padding:2px 0 10px}
+#cdn-error{max-width:640px;margin:40px auto;text-align:center;color:var(--muted)}
+
+@media (max-width:640px){
+  body{padding:8px}
+  header.top{align-items:stretch;flex-direction:column}
+  .config{width:100%}
+  .config label{flex:1}
+  input#url,input#key{width:100%;flex:1}
+  .micbar{gap:10px}
+  .micmid{min-width:100%}
+  .transcript{max-height:30vh}
+}
+</style>
+</head>
+<body>
+<div id="root"></div>
+
+<noscript><p style="color:#f87171;text-align:center">Esta app necesita JavaScript.</p></noscript>
+
+<div id="cdn-error" hidden>
+  <h2>No se pudieron cargar React / Babel desde el CDN</h2>
+  <p>Comprueba la conexión a internet (los scripts vienen de cdn.jsdelivr.net)
+     o abre este archivo desde un navegador con acceso a la red.</p>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/react@18.3.1/umd/react.production.min.js" crossorigin></script>
+<script src="https://cdn.jsdelivr.net/npm/react-dom@18.3.1/umd/react-dom.production.min.js" crossorigin></script>
+<script src="https://cdn.jsdelivr.net/npm/@babel/standalone@7.26.4/babel.min.js" crossorigin></script>
+
+<script>
+/* Aviso si el CDN no cargó (root vacío 4 s después de load) */
+window.addEventListener("load", function () {
+  setTimeout(function () {
+    if (!window.React || !window.ReactDOM ||
+        !document.getElementById("root").hasChildNodes()) {
+      document.getElementById("cdn-error").hidden = false;
+    }
+  }, 4000);
+});
+</script>
+
+<script type="text/babel" data-presets="react">
+const { useState, useRef, useEffect, useCallback } = React;
+
+const MODELOS = ["whisper", "wav2vec2"];
+const NOMBRES = { whisper: "Whisper", wav2vec2: "Wav2Vec2" };
+const ESTADO_INICIAL = () => ({
+  status: "idle",        // idle | connecting | ready
+  partial: "", bufferS: 0, nPartials: 0,
+  finals: [], nChars: 0,
+  info: "", error: "", autoRe: true,
+});
+
+/* Worklet de captura: acumula bloques de 128 muestras hasta 4096, calcula
+   el RMS (para el VU) y envía el trozo al hilo principal (buffer transferido). */
+const WORKLET_CODE = `
+class ASRCapture extends AudioWorkletProcessor {
+  constructor() { super(); this._buf = new Float32Array(4096); this._n = 0; this._s2 = 0; this._c = 0; }
+  process(inputs) {
+    const ch = inputs[0] && inputs[0][0];
+    if (!ch) return true;
+    for (let i = 0; i < ch.length; i++) {
+      const v = ch[i];
+      this._buf[this._n++] = v; this._s2 += v * v; this._c++;
+      if (this._n === this._buf.length) {
+        const out = this._buf.slice(0);
+        const rms = Math.sqrt(this._s2 / this._c);
+        this._s2 = 0; this._c = 0; this._n = 0;
+        this.port.postMessage({ type: "chunk", data: out, rms: rms }, [out.buffer]);
+      }
+    }
+    return true;
+  }
+}
+registerProcessor("asr-capture", ASRCapture);
+`;
+
+/* Float32 [-1,1] -> PCM16 little-endian (igual que float_a_pcm16 del backend) */
+function float32ToPcm16(f) {
+  const o = new Int16Array(f.length);
+  for (let i = 0; i < f.length; i++) {
+    const s = Math.max(-1, Math.min(1, f[i]));
+    o[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+  }
+  return o.buffer;
+}
+
+function fmtSeg(s) {
+  const m = Math.floor(s / 60), r = Math.floor(s % 60);
+  return m + ":" + String(r).padStart(2, "0");
+}
+
+/* URL base del backend: la escrita, o la del propio origen si se sirve desde él */
+function fmtURL(base) {
+  let b = (base || "").trim().replace(/\/+$/, "");
+  if (!b) b = location.protocol.indexOf("http") === 0 ? location.origin : "http://127.0.0.1:8000";
+  return b;
+}
+
+function wsUrl(base, model, sr, key) {
+  const b = fmtURL(base);
+  const proto = b.indexOf("https") === 0 ? "wss" : "ws";
+  return b.replace(/^https?/, proto) +
+    "/api/ws/transcribe?model=" + model +
+    "&sample_rate=" + sr + "&format=pcm16&api_key=" + encodeURIComponent(key);
+}
+
+function App() {
+  const [backendUrl, setBackendUrl] = useState(() => {
+    try {
+      return localStorage.getItem("asr.backendUrl") ||
+        (location.protocol.indexOf("http") === 0 ? location.origin : "http://127.0.0.1:8000");
+    } catch (e) { return "http://127.0.0.1:8000"; }
+  });
+  const [apiKey, setApiKey] = useState(() => {
+    try { return localStorage.getItem("asr.apiKey") || ""; } catch (e) { return ""; }
+  });
+  const [health, setHealth] = useState({ estado: "", detalle: "" });
+  const [conns, setConns] = useState({ whisper: ESTADO_INICIAL(), wav2vec2: ESTADO_INICIAL() });
+  const [mic, setMic] = useState({ status: "off", msg: "" });
+  const [micSegs, setMicSegs] = useState(0);
+  const [autoEndS, setAutoEndS] = useState(0);
+
+  /* refs: sockets y todo lo que debe sobrevivir sin re-crear handlers */
+  const wsRef = useRef({ whisper: null, wav2vec2: null });
+  const manualRef = useRef({ whisper: false, wav2vec2: false });   // cierre intencionado
+  const autoReRef = useRef({ whisper: true, wav2vec2: true });
+  const declaredSrRef = useRef({ whisper: null, wav2vec2: null }); // sr con el que se abrió
+  const audioRef = useRef({ ctx: null, stream: null, node: null, proc: null });
+  const ctxSrRef = useRef(null);       // sample rate real del AudioContext
+  const secsRef = useRef(0);           // segundos transmitidos
+  const autoEndAccRef = useRef(0);     // acumulador del modo dictado
+  const meterRef = useRef(null);        // barra VU (DOM directo, sin re-render)
+  const timerRef = useRef(null);
+  const connectRef = useRef(null);
+  /* espejos de estado para los handlers (siempre frescos, sin re-bind) */
+  const urlRef = useRef(backendUrl); urlRef.current = backendUrl;
+  const keyRef = useRef(apiKey); keyRef.current = apiKey;
+  const autoEndSRef = useRef(autoEndS); autoEndSRef.current = autoEndS;
+  const micRef = useRef(mic); micRef.current = mic;
+
+  useEffect(() => { try { localStorage.setItem("asr.backendUrl", backendUrl); } catch (e) {} }, [backendUrl]);
+  useEffect(() => { try { localStorage.setItem("asr.apiKey", apiKey); } catch (e) {} }, [apiKey]);
+
+  const setAutoRe = (model, v) => {
+    autoReRef.current[model] = v;
+    setConns(p => ({ ...p, [model]: { ...p[model], autoRe: v } }));
+  };
+
+  /* ------------------------------------------------- UN WebSocket por modelo */
+  const connect = useCallback((model) => {
+    const key = keyRef.current.trim();
+    if (!key) {
+      setConns(p => ({ ...p, [model]: { ...p[model],
+        error: "Falta la API key: se imprime al arrancar run.py (o está en secrets/api_key.txt)" } }));
+      return;
+    }
+    const previa = wsRef.current[model];
+    if (previa) {
+      manualRef.current[model] = true;
+      try { previa.close(); } catch (e) {}
+      wsRef.current[model] = null;
+    }
+    manualRef.current[model] = false;
+    const sr = ctxSrRef.current || 16000;   // tasa real del mic si ya está activo
+    declaredSrRef.current[model] = sr;
+    setConns(p => ({ ...p, [model]: { ...p[model], status: "connecting", error: "", info: "conectando…" } }));
+    let ws;
+    try { ws = new WebSocket(wsUrl(urlRef.current, model, sr, key)); }
+    catch (e) {
+      setConns(p => ({ ...p, [model]: { ...p[model], status: "error", error: "URL inválida: " + e.message } }));
+      return;
+    }
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => setConns(p => ({ ...p, [model]: { ...p[model], status: "ready", error: "", info: "" } }));
+    ws.onmessage = (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
+      if (m.type === "ready") {
+        setConns(p => ({ ...p, [model]: { ...p[model],
+          info: (m.sample_rate_entrada || "?") + " Hz → servidor 16 kHz · " + (m.format || "?") } }));
+      } else if (m.type === "partial") {
+        setConns(p => ({ ...p, [model]: { ...p[model],
+          partial: m.text || "", bufferS: m.buffer_s || 0, nPartials: p[model].nPartials + 1 } }));
+      } else if (m.type === "final") {
+        const f = {
+          text: m.text || "", dur: m.duration_s || 0, inf: m.elapsed_s || 0,
+          rtf: m.duration_s ? m.elapsed_s / m.duration_s : null,
+          voz: m.vad && m.vad.speech_ratio != null ? m.vad.speech_ratio : null,
+          segs: (m.segments || []).length, ts: new Date(),
+        };
+        setConns(p => ({ ...p, [model]: { ...p[model], partial: "", bufferS: 0,
+          finals: [...p[model].finals, f].slice(-200),
+          nChars: p[model].nChars + f.text.length } }));
+      } else if (m.type === "info") {
+        setConns(p => ({ ...p, [model]: { ...p[model], info: m.message || "" } }));
+      } else if (m.type === "error") {
+        setConns(p => ({ ...p, [model]: { ...p[model], error: m.message || "error del servidor" } }));
+      }
+    };
+    ws.onclose = () => {
+      wsRef.current[model] = null;
+      const manual = manualRef.current[model];
+      const re = autoReRef.current[model];
+      setConns(p => ({ ...p, [model]: { ...p[model], status: "idle",
+        info: manual ? "" : (re ? "conexión perdida · reintento en 3 s…" : "conexión cerrada") } }));
+      if (!manual && re) {
+        setTimeout(() => {
+          if (autoReRef.current[model] && !wsRef.current[model])
+            connectRef.current && connectRef.current(model);
+        }, 3000);
+      }
+    };
+    ws.onerror = () => setConns(p => ({ ...p, [model]: { ...p[model],
+      error: "error de WebSocket (¿backend parado? ¿API key incorrecta?)" } }));
+    wsRef.current[model] = ws;
+  }, []);
+  connectRef.current = connect;
+
+  const disconnect = useCallback((model) => {
+    manualRef.current[model] = true;          // el onclose no debe reintentar
+    const ws = wsRef.current[model];
+    if (ws) { try { ws.close(); } catch (e) {} }
+    wsRef.current[model] = null;
+    setConns(p => ({ ...p, [model]: { ...p[model], status: "idle", partial: "", bufferS: 0, info: "" } }));
+  }, []);
+
+  /* ------------------------------------------------ comandos de control WS */
+  const enviarCmd = useCallback((tipo) => {
+    MODELOS.forEach(m => {
+      const ws = wsRef.current[m];
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ type: tipo }));
+    });
+    if (tipo === "reset") {
+      setConns(p => {
+        const q = { ...p };
+        MODELOS.forEach(m => q[m] = { ...p[m], partial: "", bufferS: 0 });
+        return q;
+      });
+    }
+  }, []);
+
+  /* Trozo de audio (float32 + rms) → PCM16 → TODOS los sockets abiertos.
+     También actualiza el VU, el contador de segundos y el modo dictado. */
+  const feedChunk = useCallback((f32, rms, sr) => {
+    if (meterRef.current) {
+      const db = 20 * Math.log10((rms || 0) + 1e-8);
+      const pct = Math.max(0, Math.min(100, (db + 60) / 50 * 100));
+      meterRef.current.style.width = pct.toFixed(1) + "%";
+    }
+    const pcm = float32ToPcm16(f32);
+    const abiertos = MODELOS.filter(m => wsRef.current[m] && wsRef.current[m].readyState === 1);
+    abiertos.forEach(m => wsRef.current[m].send(pcm));
+    if (abiertos.length) {
+      const dt = f32.length / (sr || 16000);
+      secsRef.current += dt;
+      const ae = autoEndSRef.current;
+      if (ae > 0) {
+        autoEndAccRef.current += dt;
+        if (autoEndAccRef.current >= ae) {
+          autoEndAccRef.current = 0;
+          enviarCmd("end");      // modo dictado: finaliza cada N segundos
+        }
+      }
+    }
+  }, [enviarCmd]);
+
+  /* ------------------------------------------------------ micrófono (getUserMedia) */
+  const iniciarMic = async () => {
+    if (micRef.current.status === "on" || micRef.current.status === "starting") return;
+    setMic({ status: "starting", msg: "pidiendo permiso de micrófono…" });
+    try {
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia)
+        throw Object.assign(new Error(
+          "Este navegador no expone el micrófono aquí. Abre la página desde http://localhost… (o https); algunos navegadores lo bloquean en file://"), { name: "NoMediaDevices" });
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+      });
+      let ctx;
+      try { ctx = new AudioContext({ sampleRate: 16000 }); }  // 16 kHz directo si se deja
+      catch (e) { ctx = new AudioContext(); }                  // si no: tasa nativa
+      await ctx.resume();
+      ctxSrRef.current = ctx.sampleRate;
+      /* si un socket se abrió con otra tasa, reabrirlo con la correcta */
+      MODELOS.forEach(m => {
+        if (wsRef.current[m] && declaredSrRef.current[m] !== ctx.sampleRate)
+          connectRef.current(m);
+      });
+      const feed = (f32, rms) => feedChunk(f32, rms, ctx.sampleRate);
+      const src = ctx.createMediaStreamSource(stream);
+      const mute = ctx.createGain(); mute.gain.value = 0;      // sin eco local
+      let montado = false;
+      try {
+        const url = URL.createObjectURL(new Blob([WORKLET_CODE], { type: "application/javascript" }));
+        await ctx.audioWorklet.addModule(url);
+        const node = new AudioWorkletNode(ctx, "asr-capture");
+        node.port.onmessage = e => {
+          if (e.data && e.data.type === "chunk") feed(new Float32Array(e.data.data), e.data.rms);
+        };
+        src.connect(node); node.connect(mute); mute.connect(ctx.destination);
+        audioRef.current = { ctx, stream, node, proc: null };
+        montado = true;
+      } catch (e) { /* sin AudioWorklet → ScriptProcessor (navegadores viejos) */ }
+      if (!montado) {
+        const proc = ctx.createScriptProcessor(4096, 1, 1);
+        const acc = new Float32Array(4096); let n = 0, s2 = 0, c = 0;
+        proc.onaudioprocess = ev => {
+          const ch = ev.inputBuffer.getChannelData(0);
+          for (let i = 0; i < ch.length; i++) {
+            acc[n++] = ch[i]; s2 += ch[i] * ch[i]; c++;
+            if (n === acc.length) { feed(acc.slice(0), Math.sqrt(s2 / c)); n = 0; s2 = 0; c = 0; }
+          }
+        };
+        src.connect(proc); proc.connect(mute); mute.connect(ctx.destination);
+        audioRef.current = { ctx, stream, node: null, proc };
+      }
+      secsRef.current = 0; autoEndAccRef.current = 0; setMicSegs(0);
+      setMic({ status: "on", msg: "" });
+      clearInterval(timerRef.current);
+      timerRef.current = setInterval(() => setMicSegs(secsRef.current), 500);
+    } catch (e) {
+      let msg = "No se pudo acceder al micrófono: " + (e.message || e.name || e);
+      if (e && e.name === "NotAllowedError")
+        msg = "Permiso denegado: haz clic en el icono de micrófono de la barra de direcciones → Permitir, y vuelve a pulsar.";
+      else if (e && e.name === "NotFoundError")
+        msg = "No hay ningún micrófono conectado al equipo.";
+      else if (e && e.name === "NotReadableError")
+        msg = "El micrófono está siendo usado por otra aplicación.";
+      setMic({ status: "error", msg });
+    }
+  };
+
+  const pararMic = () => {
+    clearInterval(timerRef.current); timerRef.current = null;
+    const a = audioRef.current;
+    if (a.node) { try { if (a.node.port) a.node.port.onmessage = null; a.node.disconnect(); } catch (e) {} }
+    if (a.proc) { try { a.proc.onaudioprocess = null; a.proc.disconnect(); } catch (e) {} }
+    if (a.stream) a.stream.getTracks().forEach(t => t.stop());
+    if (a.ctx) { try { a.ctx.close(); } catch (e) {} }
+    audioRef.current = { ctx: null, stream: null, node: null, proc: null };
+    ctxSrRef.current = null;
+    if (meterRef.current) meterRef.current.style.width = "0%";
+    secsRef.current = 0; autoEndAccRef.current = 0;
+    setMicSegs(0);
+    setMic({ status: "off", msg: "" });
+  };
+
+  /* --------------------------------------------------------- salud backend */
+  const comprobarSalud = useCallback(async () => {
+    const key = keyRef.current.trim();
+    if (!key) { setHealth({ estado: "err", detalle: "falta la API key" }); return; }
+    setHealth({ estado: "wait", detalle: "comprobando…" });
+    try {
+      const r = await fetch(fmtURL(urlRef.current) + "/api/health", { headers: { "X-API-Key": key } });
+      const j = await r.json().catch(() => null);
+      if (r.ok && j && j.success) {
+        const d = j.data || {};
+        const mods = Object.entries(d.models || {})
+          .map(([n, m]) => n + (m && m.loaded ? " ✓" : " —")).join(" · ");
+        setHealth({ estado: "ok", detalle: (d.device || "?") + (mods ? " · " + mods : "") });
+      } else {
+        setHealth({ estado: "err", detalle: (j && j.error) || ("HTTP " + r.status) });
+      }
+    } catch (e) {
+      setHealth({ estado: "err", detalle: "sin acceso (¿backend parado o CORS?) — el WebSocket puede funcionar igual" });
+    }
+  }, []);
+  useEffect(() => { comprobarSalud(); }, []);   // al montar, si hay key
+
+  /* ------------------------------------------------------------- utilidades */
+  const limpiarPanel = (model) => setConns(p => ({ ...p, [model]: { ...p[model],
+    finals: [], nChars: 0, nPartials: 0, partial: "", bufferS: 0 } }));
+
+  const descargarTxt = () => {
+    const L = ["Transcripción ASR en vivo — " + new Date().toLocaleString("es"),
+               "Backend: " + fmtURL(backendUrl), ""];
+    MODELOS.forEach(m => {
+      L.push("===== " + NOMBRES[m] + " =====");
+      if (!conns[m].finals.length) L.push("(sin finales)");
+      conns[m].finals.forEach((f, i) => L.push(
+        "[" + (i + 1) + "] " + f.ts.toLocaleTimeString("es") + " · " + f.dur.toFixed(1) + " s\n" + (f.text || "(sin texto)")));
+      L.push("");
+    });
+    const blob = new Blob([L.join("\n")], { type: "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = "transcripcion_" + new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-") + ".txt";
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  };
+
+  /* gancho de depuración/pruebas: inyectar audio sin micrófono */
+  useEffect(() => {
+    window.__ASR_DEBUG = {
+      feedChunk: (n, sr) => {
+        const f = new Float32Array(n || 16000).fill(0.25);
+        feedChunk(f, 0.25, sr || 16000);
+      },
+      sockets: () => MODELOS.map(m => ({
+        model: m, readyState: wsRef.current[m] ? wsRef.current[m].readyState : null })),
+    };
+    return () => { clearInterval(timerRef.current); };
+  }, [feedChunk]);
+
+  const alMenosUno = MODELOS.some(m => conns[m].status === "ready");
+  const algunoFinal = MODELOS.some(m => conns[m].finals.length > 0);
+  return (
+    <div className="app">
+      <header className="top">
+        <div>
+          <h1><span className="w">Whisper</span><span className="vs">vs</span><span className="v">Wav2Vec2</span> · transcripción en vivo</h1>
+          <p className="sub">Un WebSocket independiente por modelo · mismo micrófono · PCM16 mono (el servidor remuestrea a 16 kHz)</p>
+        </div>
+        <div className="config">
+          <label>Backend
+            <input id="url" type="text" value={backendUrl}
+                   onChange={e => setBackendUrl(e.target.value)}
+                   placeholder="http://127.0.0.1:8000" />
+          </label>
+          <label>API key
+            <input id="key" type="password" value={apiKey}
+                   onChange={e => setApiKey(e.target.value)}
+                   placeholder="se imprime al arrancar run.py" />
+          </label>
+          <button className="small ghost" onClick={comprobarSalud}>Comprobar</button>
+          <span className={"badge " + (health.estado === "ok" ? "ok" : health.estado === "err" ? "err" : health.estado === "wait" ? "wait" : "")}
+                title={health.detalle || "estado del backend (GET /api/health)"}>
+            {health.estado === "ok" ? "backend OK" : health.estado === "err" ? "sin acceso" : health.estado === "wait" ? "comprobando…" : "sin comprobar"}
+          </span>
+        </div>
+      </header>
+
+      <section className="card micbar">
+        <button className={"micbtn " + (mic.status === "on" ? "on" : mic.status === "starting" ? "wait" : "")}
+                onClick={mic.status === "on" ? pararMic : iniciarMic}
+                disabled={mic.status === "starting"}
+                title={mic.status === "on" ? "Parar el micrófono" : "Activar el micrófono"}>
+          {mic.status === "on" ? "⏹" : "🎙️"}
+        </button>
+        <div className="micmid">
+          <div className="microw">
+            <b>{mic.status === "on" ? "Escuchando…" : "Micrófono parado"}</b>
+            <span className="tiempo">{mic.status === "on" ? fmtSeg(micSegs) + " transmitidos" : ""}</span>
+          </div>
+          <div className="vu"><div className="track"><div className="fill" ref={meterRef}></div></div></div>
+        </div>
+        <div className="controls">
+          <button className="ghost small" onClick={() => enviarCmd("end")} disabled={!alMenosUno}
+                  title={'Envía {"type":"end"} a TODOS los sockets abiertos: transcribe el audio acumulado y devuelve el texto final'}>
+            Finalizar frase (end)
+          </button>
+          <button className="ghost small" onClick={() => enviarCmd("reset")} disabled={!alMenosUno}
+                  title={'Envía {"type":"reset"}: vacía el buffer de audio acumulado en el servidor'}>
+            Vaciar buffer (reset)
+          </button>
+          <span className="sep"></span>
+          <label className="sel">Modo dictado (auto-end)
+            <select value={autoEndS} onChange={e => setAutoEndS(Number(e.target.value))}>
+              <option value={0}>desactivado</option>
+              <option value={3}>cada 3 s</option>
+              <option value={5}>cada 5 s</option>
+              <option value={8}>cada 8 s</option>
+              <option value={12}>cada 12 s</option>
+            </select>
+          </label>
+          <button className="ghost small" onClick={descargarTxt} disabled={!algunoFinal}>Descargar .txt</button>
+        </div>
+        <div className={"micmsg " + (mic.status === "error" ? "err" : mic.status === "on" ? "on" : "")} role="status">
+          {mic.msg || "Conecta primero los modelos que quieras oír: el audio del micrófono se envía a todos los sockets abiertos."}
+        </div>
+      </section>
+
+      <div className="paneles">
+        {MODELOS.map(m => (
+          <ModelPanel key={m} model={m} conn={conns[m]}
+                      onConnect={connect} onDisconnect={disconnect}
+                      onAutoRe={setAutoRe} onClear={limpiarPanel} />
+        ))}
+      </div>
+
+      <footer>
+        WS: <code>/api/ws/transcribe?model=…&amp;sample_rate=…&amp;format=pcm16&amp;api_key=…</code> ·
+        cliente envía PCM16 LE mono → servidor responde <code>ready</code> · <code>partial</code> (ventana móvil) ·
+        <code>final</code> (VAD + segmentos + RTF) · <code>info</code> / <code>error</code>
+      </footer>
+    </div>
+  );
+}
+
+/* Panel de un modelo: SU PROPIO socket, estado, parciales y finales */
+function ModelPanel({ model, conn, onConnect, onDisconnect, onAutoRe, onClear }) {
+  const [copiado, setCopiado] = useState(false);
+  const tRef = useRef(null);
+  useEffect(() => {
+    const el = tRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [conn.finals.length, conn.partial]);
+
+  const copiar = async () => {
+    const txt = conn.finals.map(f => f.text).join("\n").trim();
+    if (!txt) return;
+    try {
+      await navigator.clipboard.writeText(txt);
+      setCopiado(true);
+      setTimeout(() => setCopiado(false), 1500);
+    } catch (e) {}
+  };
+
+  const abierto = conn.status === "ready";
+  const etiqueta = { idle: "desconectado", connecting: "conectando…", ready: "listo" }[conn.status] || conn.status;
+  return (
+    <section className="panel" data-model={model}>
+      <header>
+        <span className="modeltag">{NOMBRES[model]}</span>
+        <span className="st">
+          <span className={"dot " + conn.status}></span>{etiqueta}
+        </span>
+        <span className="sep"></span>
+        <button className={"small " + (abierto ? "danger" : "primary")}
+                onClick={() => abierto ? onDisconnect(model) : onConnect(model)}>
+          {abierto ? "Desconectar" : "Conectar"}
+        </button>
+      </header>
+
+      <div className="chips">
+        <span className="chip">buffer {conn.bufferS ? conn.bufferS.toFixed(1) + " s" : "—"}</span>
+        <span className="chip">{conn.nPartials} parciales</span>
+        <span className="chip">{conn.finals.length} finales · {conn.nChars.toLocaleString("es")} caracteres</span>
+      </div>
+
+      <div className="partial" aria-live="polite">
+        {conn.partial ? conn.partial : <span className="ph">los parciales en vivo aparecerán aquí…</span>}
+      </div>
+
+      <div className="transcript" ref={tRef}>
+        {conn.finals.length === 0 &&
+          <div className="empty">sin frases finalizadas — pulsa «Finalizar frase (end)» o activa el modo dictado</div>}
+        {conn.finals.map((f, i) => (
+          <div className="final" key={i}>
+            <div className="texto">{f.text || "(sin texto)"}</div>
+            <div className="meta">
+              {f.ts.toLocaleTimeString("es")} · audio {f.dur.toFixed(1)} s · inferencia {f.inf.toFixed(2)} s
+              {f.rtf != null ? " · RTF " + f.rtf.toFixed(2) : ""}
+              {f.voz != null ? " · voz " + Math.round(f.voz * 100) + "%" : ""}
+              {f.segs ? " · " + f.segs + " seg." : ""}
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="acciones">
+        <label className="chk">
+          <input type="checkbox" checked={conn.autoRe}
+                 onChange={e => onAutoRe(model, e.target.checked)} />
+          auto-reconectar
+        </label>
+        <span className="sep"></span>
+        <button className="small ghost" onClick={copiar} disabled={!conn.finals.length}>
+          {copiado ? "¡copiado!" : "Copiar"}
+        </button>
+        <button className="small ghost" onClick={() => onClear(model)} disabled={!conn.finals.length}>
+          Limpiar
+        </button>
+      </div>
+
+      <div className="msgline">
+        {conn.error ? <span className="err">⚠ {conn.error}</span> : conn.info}
+      </div>
+    </section>
+  );
+}
+
+const root = ReactDOM.createRoot(document.getElementById("root"));
+root.render(<App />);
+</script>
+</body>
+</html>

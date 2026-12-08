@@ -1,0 +1,370 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Consola ASR - Whisper + Wav2Vec2 (REST + WebSocket)</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --line:#334155; --acc:#38bdf8;
+          --ok:#4ade80; --err:#f87171; --txt:#e2e8f0; --mut:#94a3b8; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+         background:var(--bg); color:var(--txt); }
+  header { padding:14px 22px; border-bottom:1px solid var(--line);
+           display:flex; align-items:center; gap:14px; flex-wrap:wrap; }
+  header h1 { font-size:1.05rem; margin:0; }
+  .badge { font-size:.75rem; padding:3px 10px; border-radius:999px;
+           background:var(--line); color:var(--mut); }
+  main { max-width:900px; margin:0 auto; padding:20px; display:grid; gap:16px; }
+  .card { background:var(--card); border:1px solid var(--line);
+          border-radius:14px; padding:18px; }
+  .card h2 { margin:0 0 4px; font-size:1rem; }
+  .card p.desc { margin:0 0 12px; color:var(--mut); font-size:.85rem; }
+  select, input[type=file], input[type=text], input[type=password] {
+          background:#0b1222; color:var(--txt); border:1px solid var(--line);
+          border-radius:8px; padding:8px 10px; font-size:.9rem; max-width:100%; }
+  input[type=text], input[type=password] { width:280px; }
+  button { background:var(--acc); color:#0b1222; border:0; border-radius:8px;
+           padding:8px 14px; font-size:.88rem; font-weight:600; cursor:pointer; }
+  button:disabled { background:var(--line); color:var(--mut); cursor:not-allowed; }
+  button.sec { background:var(--line); color:var(--txt); }
+  .fila { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin:8px 0; }
+  .salida { background:#0b1222; border:1px dashed var(--line); border-radius:10px;
+            padding:12px; min-height:52px; font-size:.92rem; white-space:pre-wrap; }
+  .estado { font-size:.8rem; margin-top:8px; color:var(--mut); }
+  .estado.err { color:var(--err); }
+  table { width:100%; border-collapse:collapse; font-size:.85rem; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--mut); font-weight:600; }
+  code { color:var(--acc); font-size:.82rem; }
+  pre.raw { background:#0b1222; border-radius:8px; padding:10px; font-size:.78rem;
+            overflow:auto; color:var(--mut); margin:8px 0 0; white-space:pre-wrap; }
+  .chips { display:flex; gap:6px; flex-wrap:wrap; }
+  .chip { font-size:.72rem; padding:2px 8px; border-radius:999px;
+          background:#0b1222; border:1px solid var(--line); }
+  .chip.ok { color:var(--ok); border-color:var(--ok); }
+  .chip.no { color:var(--err); border-color:var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Consola ASR &mdash; REST + WebSocket + API key</h1>
+  <span class="badge" id="badgeSalud">sin comprobar</span>
+  &nbsp;<a href="/static/asr-react.html" style="color:#a5b4fc">Consola React (2 modelos en vivo) &rarr;</a>
+</header>
+<main>
+
+  <div class="card">
+    <h2>API key</h2>
+    <p class="desc">Todos los endpoints la exigen (header <code>X-API-Key</code>).
+       La clave se muestra al arrancar <code>run.py</code> (o en <code>secrets/api_key.txt</code>).</p>
+    <div class="fila">
+      <input type="password" id="apiKey" placeholder="pega aquí tu API key">
+      <button id="btnKey">Guardar y comprobar</button>
+    </div>
+    <div class="estado" id="estadoKey"></div>
+  </div>
+
+  <div class="card">
+    <h2>Transcribir un audio</h2>
+    <p class="desc">POST /api/transcribe &mdash; multipart con <code>file</code> +
+       <code>model</code>. Formatos: wav, flac, ogg, mp3, webm, m4a&hellip;
+       Los audios largos se segmentan por silencios (VAD): sin palabras cortadas
+       y con marcas de tiempo por segmento.</p>
+    <div class="fila">
+      <select id="modelo">
+        <option value="whisper">whisper (Whisper-small refinado)</option>
+        <option value="wav2vec2">wav2vec2 (XLS-R 300M refinado)</option>
+      </select>
+      <input type="file" id="archivo" accept="audio/*">
+      <button id="btnTranscribir">Transcribir</button>
+    </div>
+    <div class="salida" id="salidaTrans">El texto aparecer&aacute; aqu&iacute;&hellip;</div>
+    <pre class="raw" id="segTrans" style="display:none"></pre>
+    <div class="estado" id="estadoTrans"></div>
+  </div>
+
+  <div class="card">
+    <h2>Micr&oacute;fono en vivo (WebSocket)</h2>
+    <p class="desc">WS /api/ws/transcribe &mdash; env&iacute;a el PCM del micro a la
+       tasa nativa (el servidor remuestrea a 16 kHz). Ver&aacute;s parciales cada
+       1.5 s y, al pulsar <b>Finalizar</b>, el texto completo con segmentos VAD.
+       La key va como <code>?api_key=</code> (los navegadores no pueden poner
+       headers al abrir un WebSocket).</p>
+    <div class="fila">
+      <button id="btnMic">Iniciar micr&oacute;fono</button>
+      <button id="btnMicStop" disabled>Finalizar</button>
+      <button class="sec" id="btnMicReset" disabled>Reiniciar frase</button>
+    </div>
+    <div class="salida" id="salidaFinal">El texto final aparecer&aacute; aqu&iacute;&hellip;</div>
+    <div class="salida" id="salidaParcial" style="opacity:.65; min-height:36px">(parciales en vivo&hellip;)</div>
+    <div class="estado" id="estadoMic"></div>
+  </div>
+
+  <div class="card">
+    <h2>Modelos entrenados (carpeta <code>models/</code>)</h2>
+    <p class="desc">GET /api/models &middot; POST /api/models/upload (ZIP) &middot;
+       POST /api/models/load &middot; POST /api/models/unload</p>
+
+    <div class="fila"><button class="sec" id="btnRefrescar">Refrescar lista</button></div>
+    <div id="tablaSlots"></div>
+
+    <h2 style="margin-top:16px">Subir un modelo (ZIP)</h2>
+    <div class="fila">
+      <input type="file" id="zipModelo" accept=".zip">
+      <input type="text" id="nombreModelo" placeholder="nombre de carpeta (opcional)">
+      <label style="font-size:.82rem"><input type="checkbox" id="reemplazar"> reemplazar</label>
+      <button id="btnSubir">Subir ZIP</button>
+    </div>
+    <div class="estado" id="estadoSubida"></div>
+
+    <h2 style="margin-top:16px">Cargar / liberar un slot</h2>
+    <div class="fila">
+      <select id="slotModelo">
+        <option value="whisper">whisper</option>
+        <option value="wav2vec2">wav2vec2</option>
+      </select>
+      <input type="text" id="dirModelo" placeholder="carpeta (vacío = recargar la actual)">
+      <button id="btnCargar">Cargar</button>
+      <button class="sec" id="btnDescargar">Liberar memoria</button>
+    </div>
+    <div class="estado" id="estadoSlot"></div>
+  </div>
+
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const clave = () => localStorage.getItem('asr_api_key') || '';
+if (clave()) $('apiKey').value = clave();
+
+async function api(path, opts = {}) {
+  const headers = Object.assign({'X-API-Key': clave()}, opts.headers || {});
+  const r = await fetch(path, Object.assign({}, opts, {headers}));
+  let body;
+  try { body = await r.json(); } catch (e) { body = {success:false, error:{message:'HTTP '+r.status}}; }
+  return {status: r.status, body};
+}
+const texto = (b) => (b && b.success)
+  ? (b.data && (b.data.text !== undefined ? b.data.text : JSON.stringify(b.data, null, 2)))
+  : ('ERROR: ' + (b && b.error ? b.error.message : 'respuesta inválida'));
+
+/* ---------------- API key + salud ---------------- */
+$('btnKey').onclick = async () => {
+  localStorage.setItem('asr_api_key', $('apiKey').value.trim());
+  const {status, body} = await api('/api/health');
+  const el = $('estadoKey');
+  if (body.success) {
+    const m = body.data.models, c = Object.entries(m)
+      .map(([n, v]) => `${n}: ${v.loaded ? 'cargado' : (v.exists ? 'en disco' : 'sin carpeta')}`)
+      .join(' | ');
+    $('badgeSalud').textContent = `${body.data.device} | ${c}`;
+    el.className = 'estado'; el.textContent = `Conexión OK (device=${body.data.device}).`;
+  } else {
+    $('badgeSalud').textContent = 'error de autenticación';
+    el.className = 'estado err'; el.textContent = texto(body);
+  }
+};
+
+/* ---------------- transcripción ---------------- */
+const fmtTiempo = x => {
+  const m = Math.floor(x / 60), s = Math.round(x % 60);
+  return `${String(m).padStart(2,'0')}:${String(s).padStart(2,'0')}`;
+};
+
+$('btnTranscribir').onclick = async () => {
+  const f = $('archivo').files[0];
+  if (!f) { $('estadoTrans').textContent = 'Elige un archivo primero.'; return; }
+  if (!clave()) { $('estadoTrans').textContent = 'Guarda primero tu API key.'; return; }
+  $('btnTranscribir').disabled = true;
+  $('estadoTrans').textContent = 'Transcribiendo...';
+  $('salidaTrans').textContent = '...';
+  $('segTrans').style.display = 'none';
+  const fd = new FormData();
+  fd.append('file', f); fd.append('model', $('modelo').value);
+  const {body} = await api('/api/transcribe', {method: 'POST', body: fd});
+  if (body.success) {
+    const d = body.data;
+    $('salidaTrans').textContent = d.text || '(sin texto)';
+    if (Array.isArray(d.segments) && d.segments.length > 1) {
+      $('segTrans').textContent =
+        `${d.segments.length} segmentos (VAD por silencios):\n` +
+        d.segments.map(s => `[${fmtTiempo(s.start)} → ${fmtTiempo(s.end)}] ${s.text}`)
+                  .join('\n');
+      $('segTrans').style.display = 'block';
+    }
+    $('estadoTrans').className = 'estado';
+    $('estadoTrans').textContent =
+      `modelo=${d.model} | audio=${d.duration_s}s | inferencia=${d.elapsed_s}s` +
+      (d.segments ? ` | ${d.segments.length} segmento(s)` : '');
+  } else {
+    $('salidaTrans').textContent = '';
+    $('estadoTrans').className = 'estado err';
+    $('estadoTrans').textContent = texto(body);
+  }
+  $('btnTranscribir').disabled = false;
+};
+
+/* ---------------- modelos ---------------- */
+function chip(ok, txt) { return `<span class="chip ${ok ? 'ok' : 'no'}">${txt}</span>`; }
+
+$('btnRefrescar').onclick = refrescarModelos;
+async function refrescarModelos() {
+  if (!clave()) { $('tablaSlots').textContent = 'Guarda primero tu API key.'; return; }
+  const {body} = await api('/api/models');
+  if (!body.success) { $('tablaSlots').textContent = texto(body); return; }
+  const d = body.data;
+  let html = '<table><tr><th>slot</th><th>estado</th><th>carpeta actual</th></tr>';
+  for (const [n, v] of Object.entries(d.models)) {
+    html += `<tr><td><code>${n}</code></td>
+      <td class="chips">${chip(v.loaded, v.loaded ? 'en memoria' : 'no cargado')}
+      ${chip(v.exists, v.exists ? 'carpeta existe' : 'sin carpeta')}</td>
+      <td style="word-break:break-all">${v.path}</td></tr>`;
+  }
+  html += '</table><p class="desc" style="margin-top:10px">Carpetas en <code>' +
+          d.models_root + '</code>:</p><table><tr><th>nombre</th><th>contenido</th></tr>';
+  if (!d.uploaded.length) html += '<tr><td colspan="2" style="color:var(--mut)">(vacía: sube un ZIP abajo o copia tus modelos)</td></tr>';
+  for (const u of d.uploaded) {
+    html += `<tr><td><code>${u.name}</code></td>
+      <td class="chips">${chip(u.has_config, 'config.json')}${chip(u.has_weights, 'pesos')}</td></tr>`;
+  }
+  html += '</table>';
+  $('tablaSlots').innerHTML = html;
+}
+
+$('btnSubir').onclick = async () => {
+  const f = $('zipModelo').files[0];
+  if (!f) { $('estadoSubida').textContent = 'Elige un ZIP primero.'; return; }
+  if (!clave()) { $('estadoSubida').textContent = 'Guarda primero tu API key.'; return; }
+  $('btnSubir').disabled = true; $('estadoSubida').textContent = 'Subiendo ZIP...';
+  const fd = new FormData();
+  fd.append('file', f);
+  if ($('nombreModelo').value.trim()) fd.append('name', $('nombreModelo').value.trim());
+  if ($('reemplazar').checked) fd.append('replace', 'true');
+  const {body} = await api('/api/models/upload', {method: 'POST', body: fd});
+  const el = $('estadoSubida');
+  if (body.success) {
+    el.className = 'estado';
+    el.textContent = `Modelo guardado en models/${body.data.folder} ` +
+      `(${body.data.files} archivos${body.data.has_weights ? '' : ', SIN pesos'})` +
+      (body.data.warning ? ' ⚠ ' + body.data.warning : '');
+    refrescarModelos();
+  } else { el.className = 'estado err'; el.textContent = texto(body); }
+  $('btnSubir').disabled = false;
+};
+
+$('btnCargar').onclick = async () => {
+  const payload = {model: $('slotModelo').value};
+  if ($('dirModelo').value.trim()) payload.dir = $('dirModelo').value.trim();
+  await accionSlot('/api/models/load', payload);
+};
+$('btnDescargar').onclick = async () => {
+  await accionSlot('/api/models/unload', {model: $('slotModelo').value});
+};
+async function accionSlot(ruta, payload) {
+  if (!clave()) { $('estadoSlot').textContent = 'Guarda primero tu API key.'; return; }
+  $('estadoSlot').textContent = 'Trabajando...';
+  const {body} = await api(ruta, {
+    method: 'POST', headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify(payload)
+  });
+  const el = $('estadoSlot');
+  if (body.success) {
+    el.className = 'estado';
+    el.textContent = `${body.data.model}: loaded=${body.data.loaded} | ${body.data.path}`;
+    refrescarModelos();
+  } else { el.className = 'estado err'; el.textContent = texto(body); }
+}
+
+/* ---------------- micrófono (WebSocket) ---------------- */
+let mic = {ws: null, ctx: null, stream: null, proc: null};
+function floatAPcm16(f) {                 // Float32 -> Int16 little-endian
+  const o = new Int16Array(f.length);
+  for (let i = 0; i < f.length; i++) {
+    const s = Math.max(-1, Math.min(1, f[i]));
+    o[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
+  }
+  return o.buffer;
+}
+function cerrarMic() {
+  if (mic.proc) { mic.proc.disconnect(); mic.proc = null; }
+  if (mic.ctx) { mic.ctx.close(); mic.ctx = null; }
+  if (mic.stream) { mic.stream.getTracks().forEach(t => t.stop()); mic.stream = null; }
+  if (mic.ws) { try { mic.ws.close(); } catch (e) {} mic.ws = null; }
+  $('btnMic').disabled = false; $('btnMicStop').disabled = true;
+  $('btnMicReset').disabled = true;
+}
+async function iniciarMic() {
+  if (!clave()) { $('estadoMic').textContent = 'Guarda primero tu API key.'; return; }
+  try {
+    mic.stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    mic.ctx = new AudioContext();                    // tasa nativa del sistema
+    await mic.ctx.resume();
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    mic.ws = new WebSocket(
+      `${proto}://${location.host}/api/ws/transcribe` +
+      `?model=${$('modelo').value}&sample_rate=${mic.ctx.sampleRate}` +
+      `&format=pcm16&api_key=${encodeURIComponent(clave())}`);
+    mic.ws.binaryType = 'arraybuffer';
+    mic.ws.onopen = () => {
+      const src = mic.ctx.createMediaStreamSource(mic.stream);
+      mic.proc = mic.ctx.createScriptProcessor(4096, 1, 1);
+      mic.proc.onaudioprocess = ev => {
+        if (mic.ws && mic.ws.readyState === 1) {
+          const ch = ev.inputBuffer.getChannelData(0);   // PCM a la tasa nativa
+          mic.ws.send(floatAPcm16(ch));                  // el servidor remuestrea
+        }
+      };
+      const mute = mic.ctx.createGain(); mute.gain.value = 0;  // sin eco
+      src.connect(mic.proc); mic.proc.connect(mute); mute.connect(mic.ctx.destination);
+      $('btnMic').disabled = true; $('btnMicStop').disabled = false;
+      $('btnMicReset').disabled = false;
+      $('estadoMic').className = 'estado';
+      $('estadoMic').textContent = 'Transmitiendo... habla por el micr&oacute;fono.';
+    };
+    mic.ws.onmessage = ev => {
+      const m = JSON.parse(ev.data);
+      if (m.type === 'partial') {
+        $('salidaParcial').textContent = (m.text || '') + ' ...';
+        $('estadoMic').textContent = `buffer: ${m.buffer_s}s`;
+      } else if (m.type === 'final') {
+        $('salidaParcial').textContent = '(parciales en vivo...)';
+        $('salidaFinal').textContent = m.text || '(sin texto)';
+        $('estadoMic').className = 'estado';
+        $('estadoMic').textContent = `Final: ${m.duration_s}s de audio, ` +
+          `${m.elapsed_s}s de inferencia` +
+          (m.vad && m.vad.speech_ratio !== undefined
+            ? ` | voz ${Math.round(m.vad.speech_ratio * 100)}%` : '');
+        cerrarMic();
+      } else if (m.type === 'error') {
+        $('estadoMic').className = 'estado err';
+        $('estadoMic').textContent = 'ERROR: ' + m.message;
+        cerrarMic();
+      } else if (m.type === 'info') {
+        $('estadoMic').textContent = m.message;
+      }
+    };
+    mic.ws.onclose = () => cerrarMic();
+    mic.ws.onerror = () => {
+      $('estadoMic').className = 'estado err';
+      $('estadoMic').textContent = 'ERROR de WebSocket (¿API key correcta?)';
+      cerrarMic();
+    };
+  } catch (e) {
+    $('estadoMic').className = 'estado err';
+    $('estadoMic').textContent = 'No se pudo acceder al micr&oacute;fono: ' + e.message;
+    cerrarMic();
+  }
+}
+$('btnMic').onclick = iniciarMic;
+$('btnMicStop').onclick = () => {
+  if (mic.ws && mic.ws.readyState === 1) mic.ws.send('{"type":"end"}');
+};
+$('btnMicReset').onclick = () => {
+  if (mic.ws && mic.ws.readyState === 1) mic.ws.send('{"type":"reset"}');
+};
+
+refrescarModelos();
+</script>
+</body>
+</html>

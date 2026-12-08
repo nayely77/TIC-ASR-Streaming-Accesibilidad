@@ -1,0 +1,20 @@
+CARPETA PARA SUBIR TUS MODELOS ENTRENADOS
+=========================================
+
+Coloca aquí los modelos refinados (o súbelos por API, ver README.md):
+
+  models/modelo/            <- tu modelo Whisper   (ZIP "modelo-...zip")
+  models/modelo_wav2vec2/   <- tu modelo Wav2Vec2  (ZIP "modelo_wav2vec2-...zip")
+
+Cada carpeta debe contener al menos:
+  config.json + model.safetensors (+ tokenizer/processor del export)
+
+Otras opciones:
+- Subir un ZIP por API:   POST /api/models/upload  (multipart: file=modelo.zip)
+- Apuntar un slot a otra
+  carpeta y recargarlo:   POST /api/models/load    (JSON: {"model": "whisper",
+                                                        "dir": "mi_nueva_carpeta"})
+
+Los nombres de carpeta por defecto se pueden cambiar con:
+  ASR_WHISPER_DIR / ASR_WAV2VEC2_DIR  (variables de entorno) o con los
+  flags --whisper_dir / --wav2vec2_dir de run.py.

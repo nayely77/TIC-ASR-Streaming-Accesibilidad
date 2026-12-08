@@ -1,0 +1,32 @@
+﻿# Entornos y dependencias
+**/venv/
+**/.venv/
+**/node_modules/
+**/__pycache__/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+*.py[cod]
+
+# Credenciales y configuraciones privadas
+.env
+.env.*
+!.env.example
+**/secrets/
+
+# Audios y archivos del corpus Common Voice
+backend/audio_test/
+
+# Archivos temporales del sistema
+.DS_Store
+Thumbs.db
+
+# Archivos compilados de Python
+**/__pycache__/
+*.py[cod]
+
+# Resultados detallados que contienen transcripciones
+backend/eval/*.csv
+backend/eval/*.json
+backend/eval/evaluacion_*.md
+backend/informes/informe_evaluacion_20261207_2103.docx

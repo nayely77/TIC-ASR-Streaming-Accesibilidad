@@ -1,0 +1,58 @@
+# Plantilla de nginx (la procesa el entrypoint de la imagen oficial con
+# envsubst). ${ASR_BACKEND} y ${ASR_API_KEY} llegan como variables de
+# entorno del contenedor; el resto de variables ($uri, $http_upgrade, ...)
+# son de nginx y se quedan tal cual.
+#
+# nginx replica el proxy de desarrollo de Vite:
+#   - /            -> SPA (index.html para /whisper y /wav2vec2)
+#   - /api/health  -> backend, añadiendo el header X-API-Key
+#   - /api/ws/*    -> WebSocket al backend, añadiendo X-API-Key
+#                     (el backend acepta el header también en /api/ws/*)
+#
+# El upstream se resuelve EN TIEMPO DE PETICIÓN con el DNS embebido de
+# Docker (127.0.0.11): si el contenedor del backend se recrea y cambia de
+# IP, este nginx lo sigue encontrando sin reiniciarse (valid=10s).
+
+server {
+    listen 80;
+    server_name _;
+
+    resolver 127.0.0.11 valid=10s ipv6=off;
+
+    root /usr/share/nginx/html;
+    index index.html;
+
+    # envsubst hornea aquí el valor de ASR_BACKEND (http://asr-backend:8000)
+    set $asr_backend "${ASR_BACKEND}";
+
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+
+    # SPA de React Router: /whisper y /wav2vec2 deben devolver index.html
+    location / {
+        try_files $uri /index.html;
+    }
+
+    # salud del backend (misma ruta que usaba el proxy de Vite)
+    location /api/health {
+        proxy_pass $asr_backend/api/health;
+        proxy_set_header X-API-Key ${ASR_API_KEY};
+        proxy_set_header Host $host;
+    }
+
+    # WebSocket de transcripción en vivo:
+    #   - proxy_pass SIN parte de ruta -> reenvía la URI tal cual
+    #     (/api/ws/transcribe?model=...&sample_rate=...&format=pcm16)
+    #   - la API key viaja en el header, no en la URL del navegador
+    location /api/ws/ {
+        proxy_pass $asr_backend;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header X-API-Key ${ASR_API_KEY};
+        proxy_set_header Host $host;
+        proxy_read_timeout 3600s;   # sesiones de dictado largas
+        proxy_send_timeout 3600s;
+        proxy_buffering off;
+    }
+}

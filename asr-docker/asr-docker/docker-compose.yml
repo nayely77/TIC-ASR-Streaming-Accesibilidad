@@ -1,0 +1,81 @@
+# ============================================================
+#  Pila ASR completa: backend (Whisper + Wav2Vec2) + frontend
+#  React con una pantalla por modelo.
+#
+#  Uso (desde ESTA carpeta, con los proyectos como hermanos:
+#       ../asr-backend-mvc y ../asr-frontend):
+#
+#      cp .env.example .env     # y edita ASR_API_KEY
+#      docker compose up --build -d
+#
+#      Frontend React : http://localhost:8080
+#      Backend REST   : http://localhost:8000
+# ============================================================
+
+name: asr
+
+services:
+
+  # ------------------------------------------------- backend (Flask) --
+  asr-backend:
+    build: ../asr-backend-mvc
+    image: asr-backend:mvc
+    container_name: asr-backend
+    restart: unless-stopped
+    environment:
+      # La MISMA clave para los dos servicios (la lee el .env de aquí).
+      ASR_API_KEY: ${ASR_API_KEY:?edita .env y define ASR_API_KEY}
+      ASR_HOST: "0.0.0.0"
+      ASR_PORT: "8000"
+      # /api/health sin clave: solo lo usa el healthcheck de abajo
+      ASR_PUBLIC_HEALTH: "1"
+      # ASR_DEVICE: cpu         # cuda si usas la variante GPU (ver README)
+      # ASR_VAD: silero         # fuerza el VAD neuronal
+      # ASR_LAZY: "1"           # arranca ya y carga cada modelo en su 1ª petición
+    volumes:
+      # Tus modelos entrenados (ver asr-backend-mvc/models/LEEME.txt):
+      #   models/modelo           <- Whisper refinado
+      #   models/modelo_wav2vec2  <- Wav2Vec2 refinado
+      # También aquí caen los ZIPs subidos por POST /api/models/upload.
+      - ../asr-backend-mvc/models:/app/models
+    ports:
+      - "8000:8000"             # demo REST original + cliente_prueba.py
+    # healthcheck: /api/health responde en cuanto arranca Flask; los
+    # modelos siguen cargando en paralelo (start_period generoso)
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/api/health', timeout=5)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+
+  # ------------------------------------------------ frontend (React) --
+  asr-frontend:
+    build: ../asr-frontend
+    image: asr-frontend:nginx
+    container_name: asr-frontend
+    restart: unless-stopped
+    depends_on:
+      - asr-backend
+    environment:
+      # http://NOMBRE-DEL-SERVICIO:puerto (red interna de compose)
+      ASR_BACKEND: http://asr-backend:8000
+      ASR_API_KEY: ${ASR_API_KEY:?edita .env y define ASR_API_KEY}
+    ports:
+      - "8080:80"                # abrir http://localhost:8080
+
+# ---------------------------------------------------------------- GPU ---
+# Opcional (NVIDIA): usa una imagen base con CUDA en el Dockerfile del
+# backend (p. ej. pytorch/pytorch:2.3.1-cuda12.1-cudnn8-runtime, sin
+# instalar torch de requirements-docker.txt) y descomenta esto:
+#
+#   asr-backend:
+#     deploy:
+#       resources:
+#         reservations:
+#           devices:
+#             - driver: nvidia
+#               count: all
+#               capabilities: [gpu]
+#     environment:
+#       ASR_DEVICE: cuda
